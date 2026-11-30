@@ -64,33 +64,7 @@ jobs:
         run: |
           rm -rf src-tauri/gen/android
           npx tauri android init --ci
-          MAIN_KT=$(find src-tauri/gen/android -name "MainActivity.kt" | head -n 1)
-          PKG_LINE=$(grep -m1 '^package ' "$MAIN_KT")
-          cat <<KOTLIN > "$MAIN_KT"
-$PKG_LINE
-
-import android.os.Bundle
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
-
-class MainActivity : TauriActivity() {
-  private fun hideSystemBars() {
-    WindowCompat.setDecorFitsSystemWindows(window, false)
-    val ctrl = WindowCompat.getInsetsController(window, window.decorView)
-    ctrl.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-    ctrl.hide(WindowInsetsCompat.Type.systemBars())
-  }
-  override fun onCreate(savedInstanceState: Bundle?) {
-    super.onCreate(savedInstanceState)
-    hideSystemBars()
-  }
-  override fun onWindowFocusChanged(hasFocus: Boolean) {
-    super.onWindowFocusChanged(hasFocus)
-    if (hasFocus) hideSystemBars()
-  }
-}
-KOTLIN
+          python3 -c 'import glob, pathlib; p = pathlib.Path(glob.glob("src-tauri/gen/android/**/MainActivity.kt", recursive=True)[0]); pkg = next(l for l in p.read_text().splitlines() if l.startswith("package ")); p.write_text(pkg + "\n\nimport android.graphics.Color\nimport android.os.Bundle\nimport androidx.core.view.WindowCompat\nimport androidx.core.view.WindowInsetsCompat\nimport androidx.core.view.WindowInsetsControllerCompat\n\nclass MainActivity : TauriActivity() {\n  private fun hideSystemBars() {\n    WindowCompat.setDecorFitsSystemWindows(window, false)\n    val ctrl = WindowCompat.getInsetsController(window, window.decorView)\n    ctrl.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE\n    ctrl.hide(WindowInsetsCompat.Type.systemBars())\n    window.statusBarColor = Color.TRANSPARENT\n    window.navigationBarColor = Color.TRANSPARENT\n  }\n  override fun onCreate(savedInstanceState: Bundle?) { super.onCreate(savedInstanceState); hideSystemBars() }\n  override fun onWindowFocusChanged(hasFocus: Boolean) { super.onWindowFocusChanged(hasFocus); if (hasFocus) hideSystemBars() }\n}\n")'
           cp -r src-tauri/icons/android/. src-tauri/gen/android/app/src/main/res/
           npx tauri android build --apk --target aarch64
       - name: Sign APK for direct install
