@@ -22,6 +22,7 @@
       <button id="btn-jump" class="pill pill-ghost" title="Quick Jump / Search (Ctrl+K)">
         Search <kbd>Ctrl+K</kbd>
       </button>
+      <button id="btn-define-top" class="pill pill-ghost" title="Pick a verse & tap any word to define">Define</button>
     </div>
 
     <div class="topbar-center" id="slot-pills"></div>
@@ -33,11 +34,13 @@
         <button class="seg-btn" data-mode-pick="bubbles" title="Scroll Bubbles (East-West)">Bubbles</button>
         <button class="seg-btn" data-mode-pick="scroll" title="East-West Scroll">Scroll</button>
       </div>
-      <button id="btn-pins" class="pill pill-ghost" title="Saved Verse Pins">Pins</button>
-      <button id="btn-history" class="pill pill-ghost" title="Reading History">Hist</button>
-      <button id="btn-prayer" class="pill pill-ghost" title="Personal Prayer List">Pray</button>
-      <button id="btn-plan" class="pill pill-ghost">Plan</button>
-      <button id="btn-settings" class="pill pill-ghost">Set</button>
+      <div class="topbar-tools">
+        <button id="btn-pins" class="pill pill-ghost" title="Saved Verse Pins">Pins</button>
+        <button id="btn-history" class="pill pill-ghost" title="Reading History">Hist</button>
+        <button id="btn-prayer" class="pill pill-ghost" title="Personal Prayer List">Pray</button>
+        <button id="btn-plan" class="pill pill-ghost">Plan</button>
+        <button id="btn-settings" class="pill pill-ghost">Set</button>
+      </div>
     </div>
   </header>
 
@@ -396,6 +399,20 @@
             <button id="btn-scan-dropin" class="pill pill-ghost">Scan drop_in/</button>
           </div>
           <div id="import-status" class="import-status hidden"></div>
+        </div>
+        <div class="setting-guide">
+          <strong>Dictionary &amp; Lexicon (Inception Mode)</strong>
+          <small>Highlight any word in a verse and press your shortcut, tap the floating <em>Define</em> pill, or drag the word onto the corner Lexicon orb.</small>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:4px;">
+            <span style="font-size:12.5px;">Shortcut: <kbd id="dict-hotkey-label">Ctrl+D</kbd></span>
+            <button id="btn-bind-dict-key" class="pill pill-ghost">Bind Shortcut</button>
+            <button id="btn-open-dict-direct" class="pill pill-primary">Open Dictionary</button>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px;">
+            <input id="inp-dict-code" class="pin-new-input" type="text" placeholder="Code (e.g. EASTON)" maxlength="10" style="width:140px;" />
+            <label class="pill pill-ghost" style="display:inline-flex;align-items:center;">Import Dictionary (.json/.csv/.txt/.db)<input id="inp-import-dict" type="file" accept="*/*" style="display:none;" /></label>
+          </div>
+          <div id="dict-import-status" class="import-status hidden"></div>
         </div>
         <div class="setting-guide">
           <strong>Open Scripture Licenses &amp; Credits</strong>

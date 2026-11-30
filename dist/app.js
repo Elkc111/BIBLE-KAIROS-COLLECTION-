@@ -223,6 +223,15 @@ let state = {
   fontTarget: "all",
   pinFilter: "All",
   customFolders: ["General", "Prayer", "Worship", "Comfort"],
+  dicts: [],
+  dictMode: false,
+  dictWord: "",
+  dictRef: null,
+  dictHistory: [],
+  dictData: null,
+  dictReturnAnchor: null,
+  bindingDictKey: false,
+  definePickMode: false,
 };
 
 let readTimer = null;
@@ -437,6 +446,7 @@ function applyThemeAndTypography() {
   const ws = state.prefs.wasd_step || 220;
   if (document.getElementById("wasd-slider")) document.getElementById("wasd-slider").value = ws;
   if (document.getElementById("wasd-step-val")) document.getElementById("wasd-step-val").textContent = `${ws}px`;
+  if (document.getElementById("dict-hotkey-label")) document.getElementById("dict-hotkey-label").textContent = formatHotkey(state.prefs.dict_hotkey || "ctrl+d");
   document.getElementById("toggle-pilcrow").checked = state.prefs.clean_pilcrow;
   document.getElementById("toggle-color-code").checked = !!state.prefs.color_code;
   if (document.getElementById("toggle-color-strands")) document.getElementById("toggle-color-strands").checked = state.prefs.color_strands !== false;
@@ -850,6 +860,14 @@ function renderReader() {
     el.addEventListener("click", (e) => {
       if (e.target.dataset.share || e.target.dataset.pin || e.target.dataset.links || e.target.dataset.note) return;
       const v = Number(el.dataset.verse);
+      if (state.definePickMode) {
+        e.stopPropagation();
+        setDefinePickMode(false);
+        const ref = buildRefForVerse(v);
+        const starter = pickStarterWordFromText(ref?.verseText);
+        openDictionaryView(starter, ref, true);
+        return;
+      }
       if (e.shiftKey && state.selectedVerse !== null) {
         state.selEnd = v;
       } else if (state.selectedVerse === v && (state.selEnd === null || state.selEnd === v)) {
@@ -960,6 +978,7 @@ function restoreAnchor(anchor) {
 }
 
 async function loadChapter(bookId, chapter, targetVerse = null, targetEnd = null, recordJump = true, keepSpot = false) {
+  if (state.dictMode) { state.dictMode = false; setDictChromeHidden(false); }
   const anchor = keepSpot ? captureAnchor() : null;
   if (recordJump && state.rows.length && (bookId !== state.prefs.book_id || chapter !== state.prefs.chapter)) {
     pushJumpBack();
@@ -981,6 +1000,8 @@ async function loadChapter(bookId, chapter, targetVerse = null, targetEnd = null
     restoreAnchor(anchor);
   } else {
     window.scrollTo({ top: 0, behavior: "instant" });
+    const ew = document.getElementById("ew-stage");
+    if (ew && !targetVerse) { ew.scrollLeft = 0; ew.scrollTop = 0; }
     if (targetVerse) {
       setTimeout(() => {
         const target = document.querySelector(`[data-verse="${targetVerse}"]`);
@@ -1007,6 +1028,345 @@ function stepChapter(delta) {
   }
   markReadToday();
   loadChapter(state.books[bIdx].id, chap, null, null, false);
+}
+
+
+function setDefinePickMode(on) {
+  state.definePickMode = !!on;
+  document.body.classList.toggle("define-pick-active", state.definePickMode);
+  document.getElementById("btn-define-top")?.classList.toggle("active", state.definePickMode);
+  document.getElementById("define-pick-banner")?.classList.toggle("hidden", !state.definePickMode);
+}
+
+function pickStarterWordFromText(txt) {
+  const words = String(txt || "")
+    .split(/\s+/)
+    .map((w) => w.replace(/^[^a-zA-Z0-9']+|[^a-zA-Z0-9']+$/g, ""))
+    .filter((w) => w.length >= 2);
+  const stop = new Set(["the","and","that","this","with","from","for","unto","they","them","their","have","will","shall","were","was","are","who","whom","which","what","when","where","your","into","also","there","here","been","being"]);
+  return words.find((w) => w.length >= 5 && !stop.has(w.toLowerCase()))
+    || words.find((w) => w.length >= 3 && !stop.has(w.toLowerCase()))
+    || words[0]
+    || "exhort";
+}
+
+function formatHotkey(hk) {
+  return String(hk || "ctrl+d").split("+").map((p) => p.length === 1 ? p.toUpperCase() : p.charAt(0).toUpperCase() + p.slice(1)).join("+");
+}
+
+function eventToHotkey(e) {
+  const k = e.key.toLowerCase();
+  if (["control", "shift", "alt", "meta"].includes(k)) return null;
+  const parts = [];
+  if (e.ctrlKey || e.metaKey) parts.push("ctrl");
+  if (e.altKey) parts.push("alt");
+  if (e.shiftKey) parts.push("shift");
+  parts.push(k === " " ? "space" : k);
+  return parts.join("+");
+}
+
+function matchesHotkey(e, hk) {
+  const cur = eventToHotkey(e);
+  return !!cur && cur === String(hk || "ctrl+d").toLowerCase();
+}
+
+function setDictChromeHidden(on) {
+  document.getElementById("col-headers")?.classList.toggle("hidden", on || state.prefs.view_mode !== "cols");
+  document.querySelector(".bottom-nav")?.classList.toggle("hidden", on);
+  if (on) document.getElementById("daily-card-wrap")?.classList.add("hidden");
+}
+
+function extractSelectionWithVerse() {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed) return null;
+  const reader = document.getElementById("reader");
+  if (!reader || !reader.contains(sel.anchorNode)) return null;
+  const raw = sel.toString().trim();
+  if (!raw || raw.length > 48 || /\n/.test(raw)) return null;
+  const word = raw.split(/\s+/)[0].replace(/^[^a-zA-Z0-9']+|[^a-zA-Z0-9']+$/g, "");
+  if (!word) return null;
+
+  const anchorEl = sel.anchorNode.nodeType === 3 ? sel.anchorNode.parentElement : sel.anchorNode;
+  const verseEl = anchorEl?.closest?.("[data-verse]");
+  const vNum = verseEl ? Number(verseEl.dataset.verse) : (state.selectedVerse || null);
+  return { word, verse: vNum };
+}
+
+function buildRefForVerse(verseNum) {
+  if (!state.rows.length) return null;
+  const row = state.rows.find((r) => r.verse === verseNum) || state.rows[0];
+  if (!row) return null;
+  const book = bookById(state.prefs.book_id);
+  const slotCode = state.prefs.slots[0];
+  const cell = row.cells[slotCode];
+  if (!cell) return null;
+  return {
+    bookId: book.id,
+    bookName: book.name,
+    chapter: state.prefs.chapter,
+    verse: row.verse,
+    slotCode,
+    verseText: cleanDisplayText(cell.formatted_text || cell.text),
+  };
+}
+
+function exitDictionaryView(restoreSpot = true) {
+  state.dictMode = false;
+  document.getElementById("slot-menu")?.classList.add("hidden");
+  setDictChromeHidden(false);
+  renderSlotPills();
+  renderReader();
+  if (restoreSpot && state.dictReturnAnchor) {
+    restoreAnchor(state.dictReturnAnchor);
+  }
+}
+
+function openDictSlotMenu(slotIdx, anchor) {
+  const menu = document.getElementById("slot-menu");
+  const rect = anchor.getBoundingClientRect();
+  menu.style.top = `${rect.bottom + 6}px`;
+  const dictList = (state.dicts && state.dicts.length) ? state.dicts : [
+    { code: "WEBSTER", name: "Webster's 1913", lens: "Classical & Biblical English" },
+    { code: "WORDSET", name: "Wordset (WordNet)", lens: "Modern English & Synonyms" },
+    { code: "STRONGS", name: "Strong's Lexicon", lens: "Greek & Hebrew Roots" },
+  ];
+  const slots = state.prefs.dict_slots || ["WEBSTER", "WORDSET", "STRONGS"];
+  menu.innerHTML = dictList.map((d) => {
+    const active = slots[slotIdx] === d.code ? "active" : "";
+    return `
+      <button class="slot-option ${active}" data-dcode="${escapeHtml(d.code)}">
+        <span><strong>${escapeHtml(d.code)}</strong></span>
+        <span class="slot-meta">${escapeHtml(d.name)}<br>${escapeHtml(d.lens)}</span>
+      </button>
+    `;
+  }).join("");
+  menu.classList.remove("hidden");
+  const mw = menu.offsetWidth || 270;
+  menu.style.left = `${Math.max(10, Math.min(rect.left, window.innerWidth - mw - 12))}px`;
+
+  menu.querySelectorAll("[data-dcode]").forEach((btn) => {
+    btn.onclick = async () => {
+      if (!state.prefs.dict_slots) state.prefs.dict_slots = ["WEBSTER", "WORDSET", "STRONGS"];
+      state.prefs.dict_slots[slotIdx] = btn.dataset.dcode;
+      menu.classList.add("hidden");
+      await persistPrefs();
+      await openDictionaryView(state.dictWord, state.dictRef, false);
+    };
+  });
+}
+
+function renderDictionaryView() {
+  const reader = document.getElementById("reader");
+  const vm = state.prefs.view_mode || "cols";
+  reader.classList.toggle("ew-active", vm === "bubbles" || vm === "scroll");
+  setDictChromeHidden(true);
+  setDefinePickMode(false);
+
+  const slots = state.prefs.dict_slots || ["WEBSTER", "WORDSET", "STRONGS"];
+  const curClean = (state.dictData?.clean_word || state.dictWord || "").toLowerCase();
+
+  let refHtml = "";
+  if (state.dictRef) {
+    const tokens = state.dictRef.verseText.split(/(\s+)/);
+    const wordsHtml = tokens.map((tok) => {
+      if (/^\s+$/.test(tok)) return tok;
+      const cleanTok = tok.replace(/^[^a-zA-Z0-9'’]+|[^a-zA-Z0-9'’]+$/g, "");
+      if (!cleanTok) return escapeHtml(tok);
+      const isAct = cleanTok.toLowerCase() === curClean ? "active" : "";
+      return `<span class="dict-ref-word ${isAct}" data-dict-word="${escapeHtml(cleanTok)}">${escapeHtml(tok)}</span>`;
+    }).join("");
+    refHtml = `
+      <div class="dict-ref-card">
+        <div class="dict-ref-meta">
+          <span>${escapeHtml(state.dictRef.bookName)} ${state.dictRef.chapter}:${state.dictRef.verse} &middot; ${escapeHtml(state.dictRef.slotCode)}</span>
+          <small>Tap any word in the verse to define it</small>
+        </div>
+        <div class="dict-ref-body">${wordsHtml}</div>
+      </div>
+    `;
+  }
+
+  const slotPillsHtml = slots.map((c, idx) =>
+    `<button class="version-pill" data-dict-slot="${idx}"><span class="slot-num">${idx + 1}</span><span>${escapeHtml(c)}</span><span class="chev">&#9662;</span></button>`
+  ).join("");
+
+  function renderSlotEntriesHtml(slot) {
+    if (!slot.entries.length) {
+      const sugs = (slot.suggestions || []).map((s) => `<button class="dict-syn-btn" data-dict-word="${escapeHtml(s)}">${escapeHtml(s)}</button>`).join("");
+      return {
+        items: [],
+        fullHtml: `<div class="dict-empty">No entry found for <strong>${escapeHtml(state.dictWord)}</strong> in ${escapeHtml(slot.name)}.${sugs ? `<div class="dict-syns" style="margin-top:10px;"><span style="font-size:11.5px;color:var(--text-muted);">Try:</span>${sugs}</div>` : ""}</div>`
+      };
+    }
+    if (slot.code === "STRONGS") {
+      const items = slot.entries.map((en) => {
+        const cls = en.matched_in_verse ? "dict-entry strongs-matched" : "dict-entry";
+        const badge = en.matched_in_verse ? `<span class="dict-pos">Matched in Verse</span>` : "";
+        return {
+          matched: !!en.matched_in_verse,
+          html: `
+            <div class="${cls}">
+              <div class="dict-orig-head">
+                <span class="dict-orig-script">${escapeHtml(en.orig_word)}</span>
+                <span style="font-size:12px;color:var(--text-muted);">${escapeHtml(en.translit)} &middot; <strong>${escapeHtml(en.strong_id)}</strong></span>
+              </div>
+              <div>${badge}<span class="dict-pos">${escapeHtml(en.word)}</span></div>
+              <div class="dict-def">${escapeHtml(en.definition)}</div>
+              <div class="dict-syns"><button class="dict-syn-btn" data-dict-strong="${escapeHtml(en.strong_id)}">Find all verses with ${escapeHtml(en.strong_id)} &rarr;</button></div>
+            </div>
+          `
+        };
+      });
+      return { items, fullHtml: items.map((x) => x.html).join("") };
+    }
+    const items = slot.entries.map((en) => {
+      const pos = en.pos ? `<span class="dict-pos">${escapeHtml(en.pos)}</span>` : "";
+      const ex = en.examples ? `<div class="dict-ex">&ldquo;${escapeHtml(en.examples)}&rdquo;</div>` : "";
+      const synArr = (en.synonyms || "").split(",").map((s) => s.trim()).filter(Boolean);
+      const synHtml = synArr.length
+        ? `<div class="dict-syns"><span style="font-size:11px;color:var(--text-muted);">Synonyms:</span>${synArr.map((s) => `<button class="dict-syn-btn" data-dict-word="${escapeHtml(s)}">${escapeHtml(s)}</button>`).join("")}</div>`
+        : "";
+      return { matched: false, html: `<div class="dict-entry">${pos}<div class="dict-def">${escapeHtml(en.definition)}</div>${ex}${synHtml}</div>` };
+    });
+    return { items, fullHtml: items.map((x) => x.html).join("") };
+  }
+
+  let bodyAreaHtml = "";
+  const slotDatas = state.dictData?.slots || [];
+
+  if (vm === "scroll") {
+    const railW = window.innerWidth <= 760 ? 84 : 108;
+    const prepared = slotDatas.map((s) => ({ slot: s, res: renderSlotEntriesHtml(s) }));
+    const maxCols = Math.max(1, ...prepared.map((p) => Math.max(1, p.res.items.length)));
+    let gridHtml = "";
+    prepared.forEach((p, rowIdx) => {
+      const rNum = rowIdx + 1;
+      const mb = p.slot.matched_word && p.slot.matched_word.toLowerCase() !== curClean && p.slot.entries.length
+        ? `<small style="color:var(--accent);">${escapeHtml(p.slot.matched_word)}</small>` : "";
+      gridHtml += `<div class="dict-scroll-rail" style="grid-row:${rNum};grid-column:1;"><strong>${escapeHtml(p.slot.code)}</strong><small>${escapeHtml(p.slot.name)}</small>${mb}</div>`;
+      if (!p.res.items.length) {
+        gridHtml += `<div class="dict-scroll-cell" style="grid-row:${rNum};grid-column:2;">${p.res.fullHtml}</div>`;
+      } else {
+        p.res.items.forEach((it, cIdx) => {
+          const mCls = it.matched ? "strongs-matched" : "";
+          gridHtml += `<div class="dict-scroll-cell ${mCls}" style="grid-row:${rNum};grid-column:${cIdx + 2};">${it.html}</div>`;
+        });
+      }
+    });
+    const colTracks = `${railW}px repeat(${maxCols}, minmax(260px, 360px))`;
+    bodyAreaHtml = `<div id="ew-stage" class="dict-scroll-stage" style="grid-template-columns:${colTracks};">${gridHtml}</div>`;
+  } else {
+    const cardsHtml = slotDatas.map((slot) => {
+      const matchBadge = slot.matched_word && slot.matched_word.toLowerCase() !== curClean && slot.entries.length
+        ? `<span class="dict-matched-tag">Matched: ${escapeHtml(slot.matched_word)}</span>` : "";
+      const res = renderSlotEntriesHtml(slot);
+      return `
+        <div class="dict-col-card">
+          <div class="dict-col-head">
+            <div><strong>${escapeHtml(slot.name)}</strong><small>${escapeHtml(slot.lens)}</small></div>
+            ${matchBadge}
+          </div>
+          <div class="dict-col-scroll">${res.fullHtml}</div>
+        </div>
+      `;
+    }).join("");
+
+    if (vm === "bubbles") {
+      bodyAreaHtml = `<div id="ew-stage" class="dict-bubbles-stage">${cardsHtml}</div>`;
+    } else if (vm === "stack") {
+      bodyAreaHtml = `<div class="dict-stack-list">${cardsHtml}</div>`;
+    } else {
+      bodyAreaHtml = `<div class="dict-trio-grid">${cardsHtml}</div>`;
+    }
+  }
+
+  reader.innerHTML = `
+    <div class="dict-inception">
+      <div class="dict-topbar">
+        <div class="dict-nav-left">
+          <button id="btn-dict-exit" class="pill pill-primary">&larr; Back to Bible</button>
+          <button id="btn-dict-pick-another" class="pill pill-ghost">Pick Verse</button>
+          <button id="btn-dict-back" class="icon-btn ${state.dictHistory.length ? "" : "hidden"}" title="Previous Word">&#8617;</button>
+        </div>
+        <div class="dict-search-box">
+          <input id="dict-query-input" type="text" value="${escapeHtml(state.dictWord)}" placeholder="Type any word..." autocomplete="off" />
+          <button id="btn-dict-go" class="pill pill-ghost">Define</button>
+        </div>
+        <div class="dict-slots-bar">${slotPillsHtml}</div>
+      </div>
+      ${refHtml}
+      ${bodyAreaHtml}
+    </div>
+  `;
+
+  if (vm === "bubbles" || vm === "scroll") {
+    attachHorizontalWheel(document.getElementById("ew-stage"));
+  }
+
+  document.getElementById("btn-dict-exit").onclick = () => exitDictionaryView(true);
+  document.getElementById("btn-dict-pick-another").onclick = () => {
+    exitDictionaryView(true);
+    setDefinePickMode(true);
+  };
+  document.getElementById("btn-dict-back").onclick = () => {
+    const prev = state.dictHistory.pop();
+    if (prev) openDictionaryView(prev.word, prev.ref, false);
+  };
+
+  const qInp = document.getElementById("dict-query-input");
+  const submitWord = () => {
+    const val = qInp.value.trim();
+    if (val) openDictionaryView(val, state.dictRef, true);
+  };
+  document.getElementById("btn-dict-go").onclick = submitWord;
+  qInp.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); submitWord(); } };
+
+  reader.querySelectorAll("[data-dict-slot]").forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      openDictSlotMenu(Number(btn.dataset.dictSlot), btn);
+    };
+  });
+  reader.querySelectorAll("[data-dict-word]").forEach((el) => {
+    el.onclick = () => openDictionaryView(el.dataset.dictWord, state.dictRef, true);
+  });
+  reader.querySelectorAll("[data-dict-strong]").forEach((btn) => {
+    btn.onclick = async () => {
+      const sid = btn.dataset.dictStrong;
+      if (state.dictRef) {
+        exitDictionaryView(false);
+        await openStudyModal(state.dictRef.verse, "roots", sid);
+      }
+    };
+  });
+}
+
+async function openDictionaryView(word, refInfo = null, pushHist = true) {
+  const clean = String(word || "").trim();
+  if (!clean) return;
+  if (!state.dictMode) {
+    state.dictReturnAnchor = captureAnchor();
+    state.dictMode = true;
+    state.dictHistory = [];
+  } else if (pushHist && state.dictWord && state.dictWord.toLowerCase() !== clean.toLowerCase()) {
+    state.dictHistory.push({ word: state.dictWord, ref: state.dictRef });
+  }
+  state.dictWord = clean;
+  state.dictRef = refInfo || state.dictRef || buildRefForVerse(state.selectedVerse || 1);
+  if (!state.prefs.dict_slots || !state.prefs.dict_slots.length) {
+    state.prefs.dict_slots = ["WEBSTER", "WORDSET", "STRONGS"];
+  }
+  state.dictData = await invoke("lookup_dictionary", {
+    word: clean,
+    dictSlots: state.prefs.dict_slots,
+    bookId: state.dictRef?.bookId ?? null,
+    chapter: state.dictRef?.chapter ?? null,
+    verse: state.dictRef?.verse ?? null,
+  });
+  window.getSelection()?.removeAllRanges?.();
+  document.getElementById("dict-float-pill")?.classList.add("hidden");
+  renderDictionaryView();
+  window.scrollTo({ top: 0, behavior: "instant" });
 }
 
 function openSlotMenu(slotIdx, anchor) {
@@ -1907,6 +2267,7 @@ async function init() {
   const boot = await invoke("get_bootstrap");
   document.getElementById("vault-splash")?.classList.add("hidden");
   state.translations = boot.translations;
+  state.dicts = boot.dicts || [];
   state.books = boot.books;
   state.prefs = boot.prefs;
   if (state.prefs.view_mode === "sheet") state.prefs.view_mode = "scroll";
@@ -1972,8 +2333,12 @@ async function init() {
     btn.onclick = async () => {
       state.prefs.view_mode = btn.dataset.modePick;
       applyThemeAndTypography();
-      renderSlotPills();
-      renderReader();
+      if (state.dictMode) {
+        renderDictionaryView();
+      } else {
+        renderSlotPills();
+        renderReader();
+      }
       await persistPrefs();
     };
   });
@@ -2472,6 +2837,133 @@ async function init() {
     }
   }, { passive: false });
 
+
+  // --- Inception Dictionary Triggers: Selection Pill + Drag-Drop Orb + Settings Importer & Hotkey ---
+
+  const defineBanner = document.createElement("div");
+  defineBanner.id = "define-pick-banner";
+  defineBanner.className = "define-pick-banner hidden";
+  defineBanner.innerHTML = `<span>Tap any <strong>verse</strong> to open its words in Dictionary</span><button id="btn-cancel-define-pick" class="pill pill-ghost" style="padding:3px 10px;font-size:12px;">Cancel</button>`;
+  document.body.appendChild(defineBanner);
+  document.getElementById("btn-cancel-define-pick").onclick = () => setDefinePickMode(false);
+  const btnDefineTop = document.getElementById("btn-define-top");
+  if (btnDefineTop) {
+    btnDefineTop.onclick = () => {
+      if (state.dictMode) {
+        exitDictionaryView(true);
+        setDefinePickMode(true);
+      } else {
+        setDefinePickMode(!state.definePickMode);
+      }
+    };
+  }
+
+  const floatPill = document.createElement("div");
+  floatPill.id = "dict-float-pill";
+  floatPill.className = "dict-float-pill hidden";
+  floatPill.innerHTML = `<span id="dict-pill-word"></span><button id="btn-dict-pill-go">Define</button><button id="btn-dict-pill-x" class="dict-pill-x">&times;</button>`;
+  document.body.appendChild(floatPill);
+
+  const dropOrb = document.createElement("div");
+  dropOrb.id = "dict-drop-orb";
+  dropOrb.className = "dict-drop-orb hidden";
+  dropOrb.textContent = "Drop to Define";
+  document.body.appendChild(dropOrb);
+
+  let lastSelContext = null;
+  let selCheckTimer = null;
+  function refreshSelectionPill() {
+    if (state.dictMode) { floatPill.classList.add("hidden"); return; }
+    const info = extractSelectionWithVerse();
+    if (!info) {
+      floatPill.classList.add("hidden");
+      lastSelContext = null;
+      return;
+    }
+    lastSelContext = info;
+    document.getElementById("dict-pill-word").textContent = `"${info.word}"`;
+    floatPill.classList.remove("hidden");
+  }
+  document.addEventListener("selectionchange", () => {
+    clearTimeout(selCheckTimer);
+    selCheckTimer = setTimeout(refreshSelectionPill, 140);
+  });
+  document.getElementById("btn-dict-pill-x").onclick = () => floatPill.classList.add("hidden");
+  document.getElementById("btn-dict-pill-go").onclick = () => {
+    const info = extractSelectionWithVerse() || lastSelContext;
+    if (info) openDictionaryView(info.word, buildRefForVerse(info.verse));
+  };
+
+  readerEl.addEventListener("dragstart", (e) => {
+    if (state.dictMode) return;
+    const info = extractSelectionWithVerse();
+    if (info) {
+      lastSelContext = info;
+      e.dataTransfer?.setData("text/plain", info.word);
+      dropOrb.classList.remove("hidden");
+    }
+  });
+  document.addEventListener("dragend", () => {
+    setTimeout(() => dropOrb.classList.add("hidden"), 120);
+  });
+  dropOrb.addEventListener("dragover", (e) => { e.preventDefault(); dropOrb.classList.add("over"); });
+  dropOrb.addEventListener("dragleave", () => dropOrb.classList.remove("over"));
+  dropOrb.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dropOrb.classList.remove("over");
+    dropOrb.classList.add("hidden");
+    const dropped = (e.dataTransfer?.getData("text/plain") || "").trim();
+    const word = dropped ? dropped.split(/\s+/)[0] : lastSelContext?.word;
+    const verse = lastSelContext?.verse || state.selectedVerse || 1;
+    if (word) openDictionaryView(word, buildRefForVerse(verse));
+  });
+
+  const bindBtn = document.getElementById("btn-bind-dict-key");
+  if (bindBtn) {
+    bindBtn.onclick = () => {
+      state.bindingDictKey = true;
+      bindBtn.textContent = "Press any key combo...";
+      bindBtn.classList.add("active");
+    };
+  }
+  const openDictDirectBtn = document.getElementById("btn-open-dict-direct");
+  if (openDictDirectBtn) {
+    openDictDirectBtn.onclick = () => {
+      closeAllModals();
+      const info = extractSelectionWithVerse() || lastSelContext;
+      const w = info?.word || state.dictWord || "exhort";
+      const ref = buildRefForVerse(info?.verse || state.selectedVerse || 1);
+      openDictionaryView(w, ref);
+    };
+  }
+  const inpImportDict = document.getElementById("inp-import-dict");
+  if (inpImportDict) {
+    inpImportDict.onchange = async (e) => {
+      const f = e.target.files?.[0];
+      if (!f) return;
+      const stEl = document.getElementById("dict-import-status");
+      stEl.classList.remove("hidden");
+      stEl.textContent = `Importing ${f.name}...`;
+      try {
+        const buf = new Uint8Array(await f.arrayBuffer());
+        const codeVal = document.getElementById("inp-dict-code")?.value.trim() || null;
+        const rep = await invoke("import_dictionary_bytes", {
+          filename: f.name,
+          bytes: Array.from(buf),
+          customCode: codeVal,
+          customName: null,
+        });
+        const boot = await invoke("get_bootstrap");
+        state.dicts = boot.dicts || state.dicts;
+        stEl.textContent = `Imported ${rep.code} (${rep.name}) — ${rep.entries_count.toLocaleString()} entries! Sample: "${rep.sample_word}". Tap any dictionary slot pill to swap it in.`;
+        showToast(`Imported dictionary ${rep.code}!`);
+      } catch (err) {
+        stEl.textContent = `Import error: ${err}`;
+      }
+      e.target.value = "";
+    };
+  }
+
   document.addEventListener("click", (e) => {
     const menu = document.getElementById("slot-menu");
     if (!menu.classList.contains("hidden") && !e.target.closest(".version-pill") && !e.target.closest("#slot-menu")) {
@@ -2553,12 +3045,44 @@ async function init() {
   });
   document.addEventListener("keyup", (e) => { heldKeys.delete(e.key.toLowerCase()); });
 
-  document.addEventListener("keydown", (e) => {
+  document.addEventListener("keydown", async (e) => {
+    if (state.bindingDictKey) {
+      const hk = eventToHotkey(e);
+      if (e.key === "Escape") {
+        state.bindingDictKey = false;
+        const b = document.getElementById("btn-bind-dict-key");
+        if (b) { b.textContent = "Bind Shortcut"; b.classList.remove("active"); }
+        return;
+      }
+      if (hk) {
+        e.preventDefault();
+        state.bindingDictKey = false;
+        state.prefs.dict_hotkey = hk;
+        const b = document.getElementById("btn-bind-dict-key");
+        if (b) { b.textContent = "Bind Shortcut"; b.classList.remove("active"); }
+        applyThemeAndTypography();
+        await persistPrefs();
+        showToast(`Dictionary shortcut set to ${formatHotkey(hk)}`);
+      }
+      return;
+    }
+    if (matchesHotkey(e, state.prefs?.dict_hotkey || "ctrl+d")) {
+      e.preventDefault();
+      const info = extractSelectionWithVerse() || lastSelContext;
+      const w = info?.word || state.dictWord || "exhort";
+      const ref = buildRefForVerse(info?.verse || state.selectedVerse || 1);
+      openDictionaryView(w, ref);
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
       e.preventDefault(); openSearch(); return;
     }
     if (e.key === "Escape") {
+      if (state.definePickMode) { setDefinePickMode(false); return; }
       if (document.body.classList.contains("selah-active")) { toggleSelah(false); return; }
+      const anyOpen = Array.from(document.querySelectorAll(".modal")).some((m) => !m.classList.contains("hidden"));
+      if (anyOpen) { closeAllModals(); return; }
+      if (state.dictMode) { exitDictionaryView(true); return; }
       closeAllModals(); return;
     }
     if (e.ctrlKey || e.metaKey || e.altKey) return;

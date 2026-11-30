@@ -27,6 +27,14 @@ struct TranslationInfo {
     name: String,
 }
 
+#[derive(Serialize, Clone)]
+struct DictInfo {
+    code: String,
+    name: String,
+    lens: String,
+    is_custom: bool,
+}
+
 #[derive(Serialize)]
 struct BookInfo {
     id: i64,
@@ -89,6 +97,8 @@ fn default_scroll_style() -> String { "ribbon".to_string() }
 fn default_scroll_density() -> String { "5".to_string() }
 fn default_color_strands() -> bool { true }
 fn default_wasd_step() -> i64 { 220 }
+fn default_dict_slots() -> Vec<String> { vec!["WEBSTER".to_string(), "WORDSET".to_string(), "STRONGS".to_string()] }
+fn default_dict_hotkey() -> String { "ctrl+d".to_string() }
 
 #[derive(Serialize, Deserialize, Clone)]
 struct UserPrefs {
@@ -135,11 +145,16 @@ struct UserPrefs {
     highlights: HashMap<String, String>,
     #[serde(default)]
     reading_days: Vec<String>,
+    #[serde(default = "default_dict_slots")]
+    dict_slots: Vec<String>,
+    #[serde(default = "default_dict_hotkey")]
+    dict_hotkey: String,
 }
 
 #[derive(Serialize)]
 struct BootstrapData {
     translations: Vec<TranslationInfo>,
+    dicts: Vec<DictInfo>,
     books: Vec<BookInfo>,
     prefs: UserPrefs,
     last_read_date: Option<String>,
@@ -292,7 +307,10 @@ async fn ensure_ready(state: State<'_, AppState>) -> Result<bool, String> {
         .execute_batch(
             "CREATE TABLE IF NOT EXISTS translations (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE NOT NULL, name TEXT NOT NULL, source_format TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS verses (id INTEGER PRIMARY KEY AUTOINCREMENT, translation_id INTEGER NOT NULL, book_id INTEGER NOT NULL, chapter INTEGER NOT NULL, verse INTEGER NOT NULL, text TEXT NOT NULL, formatted_text TEXT NOT NULL, heading TEXT, para_start INTEGER NOT NULL DEFAULT 0, poetry_level INTEGER NOT NULL DEFAULT 0, UNIQUE(translation_id, book_id, chapter, verse));
-             CREATE INDEX IF NOT EXISTS idx_custom_lookup ON verses(translation_id, book_id, chapter, verse);",
+             CREATE INDEX IF NOT EXISTS idx_custom_lookup ON verses(translation_id, book_id, chapter, verse);
+             CREATE TABLE IF NOT EXISTS custom_dicts (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE NOT NULL, name TEXT NOT NULL, lens TEXT NOT NULL DEFAULT 'Custom Dictionary');
+             CREATE TABLE IF NOT EXISTS custom_dict_entries (dict_code TEXT NOT NULL, word TEXT NOT NULL, pos TEXT NOT NULL DEFAULT '', definition TEXT NOT NULL, synonyms TEXT NOT NULL DEFAULT '', examples TEXT NOT NULL DEFAULT '');
+             CREATE INDEX IF NOT EXISTS idx_custom_dict_lookup ON custom_dict_entries(dict_code, word COLLATE NOCASE);",
         )
         .map_err(|e| e.to_string())?;
 
@@ -305,7 +323,15 @@ async fn ensure_ready(state: State<'_, AppState>) -> Result<bool, String> {
     let study_unpacked = state.data_dir.join("study_vault.db");
     let mut study_path = PathBuf::from("/home/kaslorin/Desktop/Letah stuff/BIBLE/study_vault.db");
     if !study_path.exists() {
-        if !study_unpacked.exists() {
+        let needs_study_unpack = if !study_unpacked.exists() {
+            true
+        } else {
+            Connection::open_with_flags(&study_unpacked, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .ok()
+                .and_then(|c| c.query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dicts'", [], |_| Ok(true)).ok())
+                .is_none()
+        };
+        if needs_study_unpack {
             let mut sdone = false;
             #[cfg(not(target_os = "android"))]
             if let Some(res_dir) = state.resource_dir.as_deref() {
@@ -369,6 +395,7 @@ fn default_prefs(available: &[TranslationInfo]) -> UserPrefs {
         active_plan: "gospels_psalms".to_string(), notes: vec![], highlights: HashMap::new(), reading_days: vec![], color_strands: true, completed_days: HashMap::new(),
         pins: vec![], slot_fonts: HashMap::new(), daily_dismissed_date: None,
         last_pin_folder: default_pin_folder(), history: vec![], prayers: vec![], wasd_step: default_wasd_step(),
+        dict_slots: default_dict_slots(), dict_hotkey: default_dict_hotkey(),
     }
 }
 
@@ -395,6 +422,30 @@ fn get_bootstrap(state: State<AppState>) -> Result<BootstrapData, String> {
     let mut b_stmt = vault
         .prepare("SELECT b.id, b.usfm_code, b.name, b.testament, COALESCE(MAX(v.chapter), 1) FROM books b LEFT JOIN verses v ON v.book_id = b.id GROUP BY b.id ORDER BY b.id")
         .map_err(|e| e.to_string())?;
+    let mut dicts = Vec::new();
+    let mut d_seen = std::collections::HashSet::new();
+    if let Ok(s_guard) = state.study.lock() {
+        if let Some(study) = s_guard.as_ref() {
+            if let Ok(mut st) = study.prepare("SELECT code, name, lens FROM dicts ORDER BY sort_order") {
+                if let Ok(rows) = st.query_map([], |r| Ok(DictInfo { code: r.get(0)?, name: r.get(1)?, lens: r.get(2)?, is_custom: false })) {
+                    for it in rows.flatten() {
+                        if d_seen.insert(it.code.clone()) { dicts.push(it); }
+                    }
+                }
+            }
+        }
+    }
+    if dicts.is_empty() {
+        dicts.push(DictInfo { code: "STRONGS".into(), name: "Strong's Lexicon".into(), lens: "Greek & Hebrew Roots".into(), is_custom: false });
+    }
+    if let Ok(mut st) = custom.prepare("SELECT code, name, lens FROM custom_dicts ORDER BY id") {
+        if let Ok(rows) = st.query_map([], |r| Ok(DictInfo { code: r.get(0)?, name: r.get(1)?, lens: r.get(2)?, is_custom: true })) {
+            for it in rows.flatten() {
+                if d_seen.insert(it.code.clone()) { dicts.push(it); }
+            }
+        }
+    }
+
     let books: Vec<BookInfo> = b_stmt
         .query_map([], |r| Ok(BookInfo { id: r.get(0)?, usfm_code: r.get(1)?, name: r.get(2)?, testament: r.get(3)?, chapters: r.get(4)? }))
         .map_err(|e| e.to_string())?
@@ -405,7 +456,7 @@ fn get_bootstrap(state: State<AppState>) -> Result<BootstrapData, String> {
     let prefs = saved.and_then(|s| serde_json::from_str::<UserPrefs>(&s).ok()).unwrap_or_else(|| default_prefs(&translations));
     let last_read_date: Option<String> = prefs_conn.query_row("SELECT val FROM kv WHERE k = 'last_read_date'", [], |r| r.get(0)).ok();
 
-    Ok(BootstrapData { translations, books, prefs, last_read_date })
+    Ok(BootstrapData { translations, dicts, books, prefs, last_read_date })
 }
 
 #[tauri::command]
@@ -809,6 +860,436 @@ struct VerseWordItem { pos: i64, word_orig: String, translit: String, gloss: Str
 #[derive(Serialize)]
 struct StudyPayload { available: bool, xrefs: Vec<XrefHit>, words: Vec<VerseWordItem> }
 
+
+#[derive(Serialize)]
+struct DictEntryItem {
+    word: String,
+    pos: String,
+    definition: String,
+    synonyms: String,
+    examples: String,
+    strong_id: String,
+    orig_word: String,
+    translit: String,
+    matched_in_verse: bool,
+}
+
+#[derive(Serialize)]
+struct DictSlotResult {
+    code: String,
+    name: String,
+    lens: String,
+    matched_word: String,
+    entries: Vec<DictEntryItem>,
+    suggestions: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct DictLookupPayload {
+    query: String,
+    clean_word: String,
+    slots: Vec<DictSlotResult>,
+}
+
+#[derive(Serialize)]
+struct DictImportReport {
+    code: String,
+    name: String,
+    lens: String,
+    entries_count: i64,
+    sample_word: String,
+}
+
+fn clean_dict_word(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’' && c != '-');
+    let no_poss = trimmed.strip_suffix("'s").or_else(|| trimmed.strip_suffix("’s")).unwrap_or(trimmed);
+    no_poss.trim_matches(|c: char| !c.is_alphanumeric() && c != '-').to_string()
+}
+
+fn dict_stem_candidates(word: &str) -> Vec<String> {
+    let low = word.to_lowercase();
+    let mut out = Vec::new();
+    let mut push_u = |s: String| {
+        if s.len() >= 2 && !out.contains(&s) { out.push(s); }
+    };
+    push_u(low.clone());
+    if let Some(stem) = low.strip_suffix("ies") { push_u(format!("{stem}y")); }
+    if let Some(stem) = low.strip_suffix("ied") { push_u(format!("{stem}y")); }
+    if let Some(stem) = low.strip_suffix("es") { push_u(stem.to_string()); }
+    if let Some(stem) = low.strip_suffix('s') { push_u(stem.to_string()); }
+    if let Some(stem) = low.strip_suffix("ed") {
+        push_u(stem.to_string());
+        push_u(format!("{stem}e"));
+    }
+    if let Some(stem) = low.strip_suffix("ing") {
+        push_u(stem.to_string());
+        push_u(format!("{stem}e"));
+    }
+    if let Some(stem) = low.strip_suffix("ly") { push_u(stem.to_string()); }
+    if let Some(stem) = low.strip_suffix("ers") { push_u(stem.to_string()); }
+    if let Some(stem) = low.strip_suffix("er") {
+        push_u(stem.to_string());
+        push_u(format!("{stem}e"));
+    }
+    if let Some(stem) = low.strip_suffix("eth") { push_u(stem.to_string()); }
+    if let Some(stem) = low.strip_suffix("est") { push_u(stem.to_string()); }
+    out
+}
+
+#[tauri::command]
+async fn lookup_dictionary(
+    state: State<'_, AppState>,
+    word: String,
+    dict_slots: Vec<String>,
+    book_id: Option<i64>,
+    chapter: Option<i64>,
+    verse: Option<i64>,
+) -> Result<DictLookupPayload, String> {
+    let clean = clean_dict_word(&word);
+    let cands = dict_stem_candidates(&clean);
+
+    let s_guard = state.study.lock().map_err(|e| e.to_string())?;
+    let c_guard = state.custom.lock().map_err(|e| e.to_string())?;
+    let study_opt = s_guard.as_ref();
+    let custom = c_guard.as_ref().ok_or("Custom vault not initialized")?;
+
+    let mut meta: HashMap<String, (String, String, bool)> = HashMap::new();
+    if let Some(study) = study_opt {
+        if let Ok(mut st) = study.prepare("SELECT code, name, lens FROM dicts") {
+            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))) {
+                for (c, n, l) in rows.flatten() { meta.insert(c, (n, l, false)); }
+            }
+        }
+    }
+    if let Ok(mut st) = custom.prepare("SELECT code, name, lens FROM custom_dicts") {
+        if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))) {
+            for (c, n, l) in rows.flatten() { meta.insert(c, (n, l, true)); }
+        }
+    }
+
+    let mut out_slots = Vec::with_capacity(dict_slots.len());
+    for code in dict_slots {
+        let (d_name, d_lens, is_custom) = meta
+            .get(&code)
+            .cloned()
+            .unwrap_or_else(|| (code.clone(), "Dictionary".to_string(), false));
+
+        if code == "STRONGS" {
+            let mut entries = Vec::new();
+            let mut matched_word = clean.clone();
+            if let Some(study) = study_opt {
+                if let (Some(b), Some(c), Some(v)) = (book_id, chapter, verse) {
+                    if let Ok(mut st) = study.prepare_cached(
+                        "SELECT w.pos, w.word_orig, w.translit, w.gloss, w.strong_id, COALESCE(l.meaning, w.gloss)
+                         FROM verse_words w LEFT JOIN lexicon l ON l.strong_id = w.strong_id
+                         WHERE w.book_id = ?1 AND w.chapter = ?2 AND w.verse = ?3 ORDER BY w.pos ASC",
+                    ) {
+                        if let Ok(rows) = st.query_map((b, c, v), |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, String>(4)?,
+                                r.get::<_, String>(5)?,
+                            ))
+                        }) {
+                            let mut scored: Vec<(i32, i64, DictEntryItem)> = Vec::new();
+                            for (pos_i, orig, tr, gloss, sid, mean) in rows.flatten() {
+                                let gl_low = gloss.to_lowercase();
+                                let mn_low = mean.to_lowercase();
+                                let mut score = 0;
+                                for cand in &cands {
+                                    if gl_low.split(|ch: char| !ch.is_alphanumeric()).any(|t| t == cand) { score += 100; break; }
+                                    if gl_low.contains(cand) { score += 60; break; }
+                                }
+                                if score == 0 {
+                                    for cand in &cands {
+                                        if mn_low.split(|ch: char| !ch.is_alphanumeric()).any(|t| t == cand) { score += 35; break; }
+                                    }
+                                }
+                                scored.push((score, pos_i, DictEntryItem {
+                                    word: gloss,
+                                    pos: sid.clone(),
+                                    definition: mean,
+                                    synonyms: String::new(),
+                                    examples: String::new(),
+                                    strong_id: sid,
+                                    orig_word: orig,
+                                    translit: tr,
+                                    matched_in_verse: score > 0,
+                                }));
+                            }
+                            scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                            entries = scored.into_iter().map(|x| x.2).collect();
+                        }
+                    }
+                }
+                if entries.is_empty() && !clean.is_empty() {
+                    let pat = format!("%{}%", clean.to_lowercase());
+                    if let Ok(mut st) = study.prepare_cached(
+                        "SELECT strong_id, orig_word, translit, gloss, meaning FROM lexicon
+                         WHERE lower(strong_id) = ?1 OR lower(gloss) LIKE ?2 OR lower(meaning) LIKE ?2 LIMIT 10",
+                    ) {
+                        if let Ok(rows) = st.query_map((&clean.to_lowercase(), &pat), |r| {
+                            Ok(DictEntryItem {
+                                word: r.get(3)?,
+                                pos: r.get(0)?,
+                                definition: r.get(4)?,
+                                synonyms: String::new(),
+                                examples: String::new(),
+                                strong_id: r.get(0)?,
+                                orig_word: r.get(1)?,
+                                translit: r.get(2)?,
+                                matched_in_verse: true,
+                            })
+                        }) {
+                            entries = rows.flatten().collect();
+                        }
+                    }
+                } else if let Some(first) = entries.iter().find(|e| e.matched_in_verse) {
+                    matched_word = format!("{} ({})", first.translit, first.strong_id);
+                }
+            }
+            out_slots.push(DictSlotResult {
+                code,
+                name: d_name,
+                lens: d_lens,
+                matched_word,
+                entries,
+                suggestions: vec![],
+            });
+            continue;
+        }
+
+        let mut entries = Vec::new();
+        let mut matched_word = clean.clone();
+        let mut suggestions = Vec::new();
+
+        let (conn_opt, tbl) = if is_custom {
+            (Some(custom), "custom_dict_entries")
+        } else {
+            (study_opt, "dict_entries")
+        };
+
+        if let Some(conn) = conn_opt {
+            let sql = format!("SELECT word, pos, definition, synonyms, examples FROM {tbl} WHERE dict_code = ?1 AND word = ?2 COLLATE NOCASE LIMIT 16");
+            if let Ok(mut st) = conn.prepare(&sql) {
+                for cand in &cands {
+                    if let Ok(rows) = st.query_map((&code, cand), |r| {
+                        Ok(DictEntryItem {
+                            word: r.get(0)?,
+                            pos: r.get(1)?,
+                            definition: r.get(2)?,
+                            synonyms: r.get(3)?,
+                            examples: r.get(4)?,
+                            strong_id: String::new(),
+                            orig_word: String::new(),
+                            translit: String::new(),
+                            matched_in_verse: false,
+                        })
+                    }) {
+                        let got: Vec<DictEntryItem> = rows.flatten().collect();
+                        if !got.is_empty() {
+                            matched_word = got[0].word.clone();
+                            entries = got;
+                            break;
+                        }
+                    }
+                }
+            }
+            if entries.is_empty() && clean.len() >= 2 {
+                let prefix = format!("{}%", &clean.chars().take(4).collect::<String>());
+                let sug_sql = format!("SELECT DISTINCT word FROM {tbl} WHERE dict_code = ?1 AND word LIKE ?2 COLLATE NOCASE ORDER BY length(word), word LIMIT 8");
+                if let Ok(mut st) = conn.prepare(&sug_sql) {
+                    if let Ok(rows) = st.query_map((&code, &prefix), |r| r.get::<_, String>(0)) {
+                        suggestions = rows.flatten().collect();
+                    }
+                }
+            }
+        }
+
+        out_slots.push(DictSlotResult {
+            code,
+            name: d_name,
+            lens: d_lens,
+            matched_word,
+            entries,
+            suggestions,
+        });
+    }
+
+    Ok(DictLookupPayload { query: word, clean_word: clean, slots: out_slots })
+}
+
+fn parse_csv_pair(line: &str) -> Option<(String, String)> {
+    let t = line.trim();
+    if t.is_empty() || t.starts_with('#') || t.starts_with("//") { return None; }
+    for sep in ["\t", "::", " | ", "|"] {
+        if let Some((a, b)) = t.split_once(sep) {
+            let w = a.trim().trim_matches('"').to_string();
+            let d = b.trim().trim_matches('"').to_string();
+            if !w.is_empty() && !d.is_empty() { return Some((w, d)); }
+        }
+    }
+    if t.starts_with('"') {
+        if let Some(end_q) = t[1..].find("\",") {
+            let w = t[1..1 + end_q].trim().to_string();
+            let d = t[2 + end_q..].trim().trim_matches('"').to_string();
+            if !w.is_empty() && !d.is_empty() { return Some((w, d)); }
+        }
+    }
+    if let Some((a, b)) = t.split_once(',') {
+        let w = a.trim().trim_matches('"').to_string();
+        let d = b.trim().trim_matches('"').to_string();
+        if !w.is_empty() && !d.is_empty() { return Some((w, d)); }
+    }
+    None
+}
+
+#[tauri::command]
+fn import_dictionary_bytes(
+    state: State<AppState>,
+    filename: String,
+    bytes: Vec<u8>,
+    custom_code: Option<String>,
+    custom_name: Option<String>,
+) -> Result<DictImportReport, String> {
+    let raw_code = custom_code.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| derive_code(&filename));
+    let code: String = raw_code.chars().filter(|c| c.is_ascii_alphanumeric()).take(10).collect::<String>().to_uppercase();
+    let code = if code.is_empty() { "DICT".to_string() } else { code };
+    let stem_name = Path::new(&filename).file_stem().and_then(|s| s.to_str()).unwrap_or("Custom Dictionary").replace(['_', '-'], " ");
+    let name = custom_name.filter(|s| !s.trim().is_empty()).unwrap_or(stem_name);
+    let low_fn = filename.to_lowercase();
+
+    let mut rows: Vec<(String, String, String, String, String)> = Vec::new();
+
+    if low_fn.ends_with(".sqlite") || low_fn.ends_with(".sqlite3") || low_fn.ends_with(".db") || low_fn.ends_with(".dct") || low_fn.ends_with(".dctx") || low_fn.ends_with(".mybible") {
+        let tmp = state.data_dir.join("dict_upload.tmp");
+        std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+        let src = Connection::open_with_flags(&tmp, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| format!("Invalid SQLite dictionary: {e}"))?;
+        let tables: Vec<String> = src.prepare("SELECT name FROM sqlite_master WHERE type='table'")
+            .map_err(|e| e.to_string())?
+            .query_map([], |r| r.get(0)).map_err(|e| e.to_string())?
+            .flatten().collect();
+        for tbl in tables {
+            let mut cols = Vec::new();
+            if let Ok(mut pst) = src.prepare(&format!("PRAGMA table_info(\"{tbl}\")")) {
+                if let Ok(crows) = pst.query_map([], |r| r.get::<_, String>(1)) {
+                    cols = crows.flatten().collect();
+                }
+            }
+            let pick = |names: &[&str]| -> Option<String> {
+                names.iter().find_map(|cand| cols.iter().find(|c| c.eq_ignore_ascii_case(cand)).cloned())
+            };
+            let Some(w_col) = pick(&["word", "term", "topic", "headword", "entry", "title", "strong_id"]) else { continue; };
+            let Some(d_col) = pick(&["definition", "meaning", "def", "data", "content", "text", "description"]) else { continue; };
+            let p_col = pick(&["pos", "speech_part", "part_of_speech"]);
+            let s_col = pick(&["synonyms", "synonym"]);
+            let e_col = pick(&["examples", "example"]);
+            let sql = format!(
+                "SELECT \"{w_col}\", {}, \"{d_col}\", {}, {} FROM \"{tbl}\"",
+                p_col.as_ref().map(|c| format!("\"{c}\"")).unwrap_or_else(|| "''".into()),
+                s_col.as_ref().map(|c| format!("\"{c}\"")).unwrap_or_else(|| "''".into()),
+                e_col.as_ref().map(|c| format!("\"{c}\"")).unwrap_or_else(|| "''".into()),
+            );
+            if let Ok(mut st) = src.prepare(&sql) {
+                if let Ok(qrows) = st.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0).unwrap_or_default(),
+                        r.get::<_, String>(1).unwrap_or_default(),
+                        r.get::<_, String>(2).unwrap_or_default(),
+                        r.get::<_, String>(3).unwrap_or_default(),
+                        r.get::<_, String>(4).unwrap_or_default(),
+                    ))
+                }) {
+                    for (w, p, d, s, ex) in qrows.flatten() {
+                        let cw = strip_tags_simple(&w).trim().to_string();
+                        let cd = strip_tags_simple(&d).trim().to_string();
+                        if !cw.is_empty() && !cd.is_empty() {
+                            rows.push((cw, p.trim().to_string(), cd, s.trim().to_string(), ex.trim().to_string()));
+                        }
+                    }
+                }
+            }
+            if !rows.is_empty() { break; }
+        }
+        let _ = std::fs::remove_file(&tmp);
+    } else if low_fn.ends_with(".json") {
+        let text = String::from_utf8(bytes).map_err(|_| "JSON must be UTF-8".to_string())?;
+        let val: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("Invalid JSON: {e}"))?;
+        if let Some(obj) = val.as_object() {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    if !k.trim().is_empty() && !s.trim().is_empty() {
+                        rows.push((k.trim().into(), String::new(), s.trim().into(), String::new(), String::new()));
+                    }
+                } else if let Some(m_arr) = v.get("meanings").and_then(|m| m.as_array()) {
+                    let w = v.get("word").and_then(|x| x.as_str()).unwrap_or(k).trim().to_string();
+                    for m in m_arr {
+                        if let Some(d) = m.get("def").or_else(|| m.get("definition")).and_then(|x| x.as_str()) {
+                            let pos = m.get("speech_part").or_else(|| m.get("pos")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            let syns = m.get("synonyms").and_then(|x| x.as_array()).map(|arr| arr.iter().filter_map(|z| z.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+                            let ex = m.get("example").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            rows.push((w.clone(), pos, d.trim().into(), syns, ex));
+                        }
+                    }
+                } else if let Some(d) = v.get("definition").or_else(|| v.get("meaning")).and_then(|x| x.as_str()) {
+                    let pos = v.get("pos").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let syns = v.get("synonyms").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    rows.push((k.trim().into(), pos, d.trim().into(), syns, String::new()));
+                }
+            }
+        } else if let Some(arr) = val.as_array() {
+            for item in arr {
+                let w = item.get("word").or_else(|| item.get("term")).and_then(|x| x.as_str()).unwrap_or("").trim();
+                let d = item.get("definition").or_else(|| item.get("meaning")).or_else(|| item.get("def")).and_then(|x| x.as_str()).unwrap_or("").trim();
+                if !w.is_empty() && !d.is_empty() {
+                    let pos = item.get("pos").or_else(|| item.get("speech_part")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let syns = item.get("synonyms").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let ex = item.get("example").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    rows.push((w.into(), pos, d.into(), syns, ex));
+                }
+            }
+        }
+    } else {
+        let text = String::from_utf8_lossy(&bytes);
+        for line in text.lines() {
+            if let Some((w, d)) = parse_csv_pair(line) {
+                rows.push((w, String::new(), d, String::new(), String::new()));
+            }
+        }
+    }
+
+    if rows.is_empty() {
+        return Err("No valid word/definition entries found in file.".into());
+    }
+
+    let mut c_guard = state.custom.lock().map_err(|e| e.to_string())?;
+    let custom = c_guard.as_mut().ok_or("Custom vault not initialized")?;
+    let sample_word = rows[0].0.clone();
+    let lens = "Custom Dictionary".to_string();
+
+    let tx = custom.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute("INSERT OR REPLACE INTO custom_dicts (code, name, lens) VALUES (?1, ?2, ?3)", (&code, &name, &lens)).map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM custom_dict_entries WHERE dict_code = ?1", (&code,)).map_err(|e| e.to_string())?;
+    {
+        let mut ins = tx.prepare("INSERT INTO custom_dict_entries (dict_code, word, pos, definition, synonyms, examples) VALUES (?1, ?2, ?3, ?4, ?5, ?6)").map_err(|e| e.to_string())?;
+        for (w, p, d, s, ex) in &rows {
+            ins.execute((&code, w, p, d, s, ex)).map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+
+    Ok(DictImportReport {
+        code,
+        name,
+        lens,
+        entries_count: rows.len() as i64,
+        sample_word,
+    })
+}
+
 #[tauri::command]
 async fn get_verse_study(state: State<'_, AppState>, book_id: i64, chapter: i64, verse: i64, translations: Vec<String>, min_votes: i64) -> Result<StudyPayload, String> {
     let s_guard = state.study.lock().map_err(|e| e.to_string())?;
@@ -1071,7 +1552,9 @@ pub fn run() {
             get_verse_study,
             get_strongs_occurrences,
             export_binary_file,
-            pick_android_backup_dir
+            pick_android_backup_dir,
+            lookup_dictionary,
+            import_dictionary_bytes
         ])
         .run(tauri::generate_context!())
         .expect("error while running Bible: Kairos Collection");
