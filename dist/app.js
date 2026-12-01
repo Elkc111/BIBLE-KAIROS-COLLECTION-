@@ -2396,6 +2396,31 @@ async function init() {
   document.getElementById("tab-recent-view").onclick = () => { state.pinsTab = "recent"; renderPinsModal(); };
   window.addEventListener("popstate", () => closeAllModals(true));
 
+  if (window.__TAURI__?.app?.onBackButtonPress) {
+    window.__TAURI__.app.onBackButtonPress(async () => {
+      const anyModal = Array.from(document.querySelectorAll(".modal")).some((m) => !m.classList.contains("hidden"));
+      if (anyModal) { closeAllModals(); return; }
+      if (state.definePickMode) { setDefinePickMode(false); return; }
+      if (state.dictMode) {
+        if (state.dictHistory.length) {
+          const prev = state.dictHistory.pop();
+          if (prev) await openDictionaryView(prev.word, prev.ref, false);
+        } else {
+          exitDictionaryView(true);
+        }
+        return;
+      }
+      if (state.jumpStack.length) {
+        const prev = state.jumpStack.pop();
+        document.getElementById("btn-jump-back")?.classList.toggle("hidden", state.jumpStack.length === 0);
+        if (prev) await loadChapter(prev.bookId, prev.chapter, prev.verse, null, false);
+        return;
+      }
+      try { await window.__TAURI__.app.exit(0); } catch (_) { window.history.back(); }
+    });
+  }
+
+
   const backBtn = document.getElementById("btn-jump-back");
   if (backBtn) {
     backBtn.onclick = () => {
@@ -2673,30 +2698,94 @@ async function init() {
       }
     };
   }
+function smartMergePrefs(cur, inc, applySettings = false) {
+  const out = applySettings ? { ...cur, ...inc } : { ...cur };
+
+  const pinMap = new Map();
+  [...(cur.pins || []), ...(inc.pins || [])].forEach((p) => {
+    const key = `${p.book_id}:${p.chapter}:${p.verse}:${p.end_verse || p.verse}`;
+    pinMap.set(key, p);
+  });
+  out.pins = Array.from(pinMap.values());
+
+  const noteMap = new Map();
+  [...(cur.notes || []), ...(inc.notes || [])].forEach((n) => {
+    const key = `${n.book_id}:${n.chapter}:${n.verse}`;
+    const prev = noteMap.get(key);
+    if (!prev || String(n.updated_at || "") >= String(prev.updated_at || "")) noteMap.set(key, n);
+  });
+  out.notes = Array.from(noteMap.values());
+
+  out.highlights = { ...(cur.highlights || {}), ...(inc.highlights || {}) };
+
+  const prayMap = new Map();
+  [...(cur.prayers || []), ...(inc.prayers || [])].forEach((pr) => {
+    const key = pr.id || String(pr.text || "").trim().toLowerCase();
+    if (!key) return;
+    const prev = prayMap.get(key);
+    prayMap.set(key, prev ? { ...prev, ...pr, answered: !!(prev.answered || pr.answered) } : pr);
+  });
+  out.prayers = Array.from(prayMap.values());
+
+  const histSeen = new Set();
+  const histOut = [];
+  [...(inc.history || []), ...(cur.history || [])].forEach((h) => {
+    const key = `${h.book_id}:${h.chapter}:${h.verse || ""}`;
+    if (!histSeen.has(key)) { histSeen.add(key); histOut.push(h); }
+  });
+  out.history = histOut.slice(0, 60);
+
+  out.reading_days = Array.from(new Set([...(cur.reading_days || []), ...(inc.reading_days || [])])).sort();
+
+  const comp = {};
+  for (const src of [cur.completed_days || {}, inc.completed_days || {}]) {
+    for (const [plan, days] of Object.entries(src)) {
+      if (!comp[plan]) comp[plan] = new Set();
+      (days || []).forEach((d) => comp[plan].add(d));
+    }
+  }
+  out.completed_days = Object.fromEntries(Object.entries(comp).map(([k, s]) => [k, Array.from(s).sort((a, b) => a - b)]));
+  return out;
+}
+
   document.getElementById("btn-export-backup").onclick = async () => {
-    const payload = JSON.stringify({ kairos_backup: 1, prefs: state.prefs }, null, 2);
+    const payload = JSON.stringify({ kairos_backup: 1, exported_at: new Date().toISOString(), prefs: state.prefs }, null, 2);
     await exportFileOrShare(`kairos-backup-${localDateKey()}.txt`, payload);
   };
   document.getElementById("inp-import-backup").onchange = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const files = Array.from(e.target.files || []);
+    if (!files.length) return;
     try {
-      const obj = JSON.parse(await file.text());
-      if (!obj.prefs || !Array.isArray(obj.prefs.slots)) throw new Error("bad");
-      state.prefs = { ...state.prefs, ...obj.prefs };
+      const parsed = [];
+      for (const file of files) {
+        try {
+          const obj = JSON.parse(await file.text());
+          if (obj.prefs && Array.isArray(obj.prefs.slots)) {
+            const ts = obj.exported_at ? (Date.parse(obj.exported_at) || file.lastModified || 0) : (file.lastModified || 0);
+            parsed.push({ file, obj, ts });
+          }
+        } catch (_) {}
+      }
+      if (!parsed.length) throw new Error("bad");
+      parsed.sort((a, b) => a.ts - b.ts);
+
+      const beforePins = (state.prefs.pins || []).length;
+      parsed.forEach((item, idx) => {
+        const isNewest = idx === parsed.length - 1;
+        state.prefs = smartMergePrefs(state.prefs, item.obj.prefs, isNewest);
+      });
       (state.prefs.pins || []).forEach((p) => {
         if (p.folder && !state.customFolders.includes(p.folder)) state.customFolders.push(p.folder);
       });
       await persistPrefs();
       applyThemeAndTypography();
       await loadChapter(state.prefs.book_id, state.prefs.chapter, null, null, false);
-      showToast("Progress & settings recovered!");
+      showToast(`Merged ${parsed.length} backup(s)! Pins: ${beforePins} → ${state.prefs.pins.length}`);
     } catch (_) {
       showToast("Invalid backup file");
     }
     e.target.value = "";
   };
-
   document.getElementById("btn-settings").onclick = () => {
     openModal("modal-settings");
   };

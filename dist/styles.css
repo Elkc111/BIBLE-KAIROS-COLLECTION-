@@ -1430,7 +1430,7 @@ html[data-theme="parchment"], html[data-theme="wood"], html[data-theme="stone"],
 
 @media (pointer: coarse) {
   .topbar { padding-top: max(env(safe-area-inset-top, 0px), 10px) !important; }
-  .bottom-nav { padding-bottom: max(22px, calc(12px + env(safe-area-inset-bottom, 0px))); margin-bottom: 6px; }
+  .bottom-nav { padding-bottom: max(58px, calc(16px + env(safe-area-inset-bottom, 0px))); margin-bottom: 10px; }
 }
 
 .define-pick-banner {
